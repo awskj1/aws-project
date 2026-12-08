@@ -2,6 +2,7 @@
 import http.server
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -29,6 +30,9 @@ DEFAULT_CONFIG = {
         "probe_server": "",
         "probe_token": "",
         "bbr_dns_script_url": "",
+        "cf_api_token": "",
+        "cf_zone_id": "",
+        "cf_proxied": False,
         "hw_access_key_id": "",
         "hw_secret_access_key": "",
         "hw_dns_region": "",
@@ -54,8 +58,13 @@ def ensure_dirs():
     STATE_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def sanitize_node_ids(raw_ids: str) -> str:
+    nums = re.findall(r"\d+", str(raw_ids or ""))
+    return " ".join(nums)
+
+
 def normalize_node(raw: dict) -> dict:
-    ip = str(raw.get("ip", "")).strip()
+    ip = str(raw.get("ip") or "").strip()
     init_ip = str(raw.get("initial_ip") or ip).strip()
     sid = str(raw.get("server_id") or raw.get("id") or f"srv-{int(time.time() * 1000)}").strip()
     return {
@@ -68,8 +77,8 @@ def normalize_node(raw: dict) -> dict:
         "ssh_user": str(raw.get("ssh_user") or "root").strip(),
         "ssh_password": str(raw.get("ssh_password") or ""),
         "ddns_domain": str(raw.get("ddns_domain") or "").strip(),
-        "active_node_ids": str(raw.get("active_node_ids") or "").strip(),
-        "failover_node_ids": str(raw.get("failover_node_ids") or "").strip(),
+        "active_node_ids": sanitize_node_ids(raw.get("active_node_ids") or ""),
+        "failover_node_ids": sanitize_node_ids(raw.get("failover_node_ids") or ""),
         "traffic_limit_gb": float(raw.get("traffic_limit_gb") if raw.get("traffic_limit_gb") not in (None, "") else 900.0),
         "check_port": int(raw.get("check_port") or 443),
         "traffic_exceeded": bool(raw.get("traffic_exceeded", False)),
@@ -135,17 +144,18 @@ def read_log(server_id: str, lines: int = 200) -> str:
     return "\n".join(content[-lines:])
 
 
-def send_tg_alert(g: dict, title: str, node: dict, detail: str):
+def send_tg_alert(g: dict, title: str, node: dict, detail: str) -> tuple[bool, str]:
     token = str(g.get("tg_bot_token") or "").strip()
     chat_id = str(g.get("tg_chat_id") or "").strip()
+    sid = node.get("server_id") or "panel"
     if not token or not chat_id:
-        append_log(node["server_id"], f"[TG跳过] 未配置 TG 参数: {title}")
-        return
+        append_log(sid, f"[TG跳过] 未配置 TG 参数: {title}")
+        return False, "未配置 tg_bot_token 或 tg_chat_id"
     text = (
         f"{title}\n"
-        f"• 名称: {node.get('name')}\n"
-        f"• server_id: {node.get('server_id')}\n"
-        f"• 角色: {node.get('role')}\n"
+        f"• 名称: {node.get('name') or sid}\n"
+        f"• server_id: {sid}\n"
+        f"• 角色: {node.get('role') or '-'}\n"
         f"• initial_ip: {node.get('initial_ip') or '-'}\n"
         f"• 当前 IP: {node.get('ip') or '-'}\n"
         f"• 域名: {node.get('ddns_domain') or '-'}\n"
@@ -155,9 +165,50 @@ def send_tg_alert(g: dict, title: str, node: dict, detail: str):
         data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
         req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendMessage", data=data, method="POST")
         with urllib.request.urlopen(req, timeout=10) as resp:
-            append_log(node["server_id"], f"[TG已发送] HTTP {resp.status}")
+            append_log(sid, f"[TG已发送] HTTP {resp.status}")
+            return True, f"TG 发送成功 (HTTP {resp.status})"
     except Exception as e:
-        append_log(node["server_id"], f"[TG失败] {e}")
+        append_log(sid, f"[TG失败] {e}")
+        return False, f"TG 发送失败: {e}"
+
+
+def update_cf_dns_a_record(g: dict, domain: str, ip: str, sid: str) -> tuple[bool, str]:
+    token = str(g.get("cf_api_token") or "").strip()
+    zone_id = str(g.get("cf_zone_id") or "").strip()
+    proxied = bool(g.get("cf_proxied", False))
+    domain = domain.strip().rstrip(".")
+    ip = ip.strip()
+    if not token or not zone_id or not domain or not ip:
+        return False, "Cloudflare Token/ZoneID/域名/IP 不完整"
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    try:
+        list_url = f"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records?type=A&name={urllib.parse.quote(domain)}"
+        req = urllib.request.Request(list_url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+        records = info.get("result") or []
+        payload = json.dumps({"type": "A", "name": domain, "content": ip, "ttl": 60, "proxied": proxied}).encode("utf-8")
+        if records:
+            rec_id = records[0]["id"]
+            put_url = f"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records/{rec_id}"
+            req2 = urllib.request.Request(put_url, data=payload, headers=headers, method="PUT")
+        else:
+            post_url = f"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records"
+            req2 = urllib.request.Request(post_url, data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req2, timeout=12) as resp2:
+            res_json = json.loads(resp2.read().decode("utf-8"))
+        if res_json.get("success"):
+            append_log(sid, f"[DNS-CF] {domain} A记录 -> {ip} 成功")
+            return True, f"Cloudflare 解析已更新: {domain} -> {ip}"
+        append_log(sid, f"[DNS-CF失败] {res_json}")
+        return False, f"Cloudflare 返回失败: {res_json}"
+    except Exception as e:
+        append_log(sid, f"[DNS-CF异常] {e}")
+        return False, f"Cloudflare 异常: {e}"
 
 
 def is_local_machine(ip: str) -> bool:
@@ -202,10 +253,71 @@ def run_remote_or_local(node: dict, script_body: str, timeout_sec: int = 180) ->
         return 1, f"SSH执行异常: {e}"
 
 
+def apply_dns_update(g: dict, domain: str, target_ip: str, node: dict):
+    sid = node.get("server_id") or "panel"
+    if not domain or not target_ip:
+        append_log(sid, "[DNS跳过] 域名或目标 IP 为空")
+        return
+    if str(g.get("cf_api_token") or "").strip() and str(g.get("cf_zone_id") or "").strip():
+        update_cf_dns_a_record(g, domain, target_ip, sid)
+        return
+    if str(g.get("hw_access_key_id") or "").strip() and str(g.get("hw_secret_access_key") or "").strip() and str(g.get("hw_dns_region") or "").strip():
+        hw_script = f"""
+set -e
+export HW_ACCESS_KEY_ID="{g.get('hw_access_key_id')}"
+export HW_SECRET_ACCESS_KEY="{g.get('hw_secret_access_key')}"
+export HW_DNS_REGION="{g.get('hw_dns_region')}"
+export DDNS_DOMAIN="{domain}"
+export TARGET_IP="{target_ip}"
+python3 - <<'PY'
+import os
+from huaweicloudsdkcore.auth.credentials import BasicCredentials
+from huaweicloudsdkdns.v2.region.dns_region import DnsRegion
+from huaweicloudsdkdns.v2 import (
+    DnsClient, ListPublicZonesRequest, ListRecordSetsByZoneRequest,
+    CreateRecordSetRequest, CreateRecordSetRequestBody,
+    UpdateRecordSetRequest, UpdateRecordSetReq
+)
+
+domain = os.environ["DDNS_DOMAIN"].rstrip(".") + "."
+parts = domain.rstrip(".").split(".")
+zone_name = ".".join(parts[-2:]) + "." if len(parts) >= 2 else domain
+ip = os.environ["TARGET_IP"]
+creds = BasicCredentials(os.environ["HW_ACCESS_KEY_ID"], os.environ["HW_SECRET_ACCESS_KEY"])
+client = DnsClient.new_builder().with_credentials(creds).with_region(DnsRegion.value_of(os.environ["HW_DNS_REGION"])).build()
+zones = client.list_public_zones(ListPublicZonesRequest(name=zone_name)).zones
+if zones:
+    zid = zones[0].id
+    rs = client.list_record_sets_by_zone(ListRecordSetsByZoneRequest(zone_id=zid, name=domain)).recordsets
+    if rs:
+        client.update_record_set(UpdateRecordSetRequest(
+            zone_id=zid, recordset_id=rs[0].id,
+            body=UpdateRecordSetReq(name=domain, type="A", ttl=60, records=[ip])
+        ))
+    else:
+        client.create_record_set(CreateRecordSetRequest(
+            zone_id=zid,
+            body=CreateRecordSetRequestBody(name=domain, type="A", ttl=60, records=[ip])
+        ))
+    print(f"华为云DNS已更新: {{domain}} -> {{ip}}")
+else:
+    print(f"未找到华为云公网域名区: {{zone_name}}")
+PY
+"""
+        code, out = run_remote_or_local(node, hw_script, timeout_sec=45)
+        for line in out.splitlines():
+            if line.strip():
+                append_log(sid, f"[DNS-HW] {line}")
+        if code != 0:
+            append_log(sid, f"[DNS-HW失败] exit={code}")
+    else:
+        append_log(sid, f"[DNS提示] 未配置 CF 或华为云凭据，目标解析 {domain} -> {target_ip}")
+
+
 def build_step_script(step: str, g: dict, node: dict, override_node_ids: str = "", override_ip: str = "") -> str:
     ddns_domain = str(node.get("ddns_domain") or "").strip()
     target_ip = (override_ip or node.get("ip") or "").strip()
-    node_ids = (override_node_ids or node.get("active_node_ids") or "").strip()
+    node_ids = sanitize_node_ids(override_node_ids or node.get("active_node_ids") or "")
     limit_gb = float(node.get("traffic_limit_gb") if node.get("traffic_limit_gb") is not None else g.get("traffic_limit_gb", 900.0))
     count_mode = str(g.get("traffic_count_mode") or "tx")
     check_port = int(node.get("check_port") or g.get("check_port") or 443)
@@ -245,7 +357,7 @@ if [ -d /etc/v2node ] && command -v jq >/dev/null 2>&1 && [ -n "{node_ids}" ]; t
   systemctl restart v2node 2>/dev/null || true
   echo "已写入 /etc/v2node/config.json 并尝试重启 v2node"
 else
-  echo "未检测到 /etc/v2node 或未填写 NodeID，跳过写文件"
+  echo "未检测到 /etc/v2node 或未填写有效数字 NodeID，跳过写文件"
 fi
 """
 
@@ -313,6 +425,10 @@ def execute_steps_for_node(server_id: str, steps: list[str], override_node_ids: 
             return
         for st in steps:
             append_log(server_id, f"--- 开始 {st} (server_id={server_id}, initial_ip={node.get('initial_ip')}, ip={node.get('ip')}) ---")
+            if st == "dns_wall":
+                target_ip = (override_ip or node.get("ip") or "").strip()
+                domain = str(node.get("ddns_domain") or "").strip()
+                apply_dns_update(g, domain, target_ip, node)
             script = build_step_script(st, g, node, override_node_ids=override_node_ids, override_ip=override_ip)
             code, out = run_remote_or_local(node, script)
             for line in out.splitlines():
@@ -354,24 +470,27 @@ def trigger_failover_now(primary_server_id: str, reason: str = "手动触发切�
         return False, "未找到主服务器"
 
     target_backup = pick_healthy_backup(cfg, g)
-    failover_ids = str(primary.get("failover_node_ids") or primary.get("active_node_ids") or "").strip()
+    failover_ids = sanitize_node_ids(primary.get("failover_node_ids") or primary.get("active_node_ids") or "")
     backup_ip = str(target_backup.get("ip") or primary.get("ip") or "").strip() if target_backup else str(primary.get("ip") or "").strip()
+    domain = str(primary.get("ddns_domain") or (target_backup.get("ddns_domain") if target_backup else "") or "").strip()
 
     primary["traffic_exceeded"] = True
     save_config(cfg)
 
     append_log(
         primary_server_id,
-        f"[切机触发] 原因={reason} | 目标备机={target_backup['server_id'] if target_backup else '无'} ({backup_ip}) | NodeIDs={failover_ids}",
+        f"[切机触发] 原因={reason} | 目标备机={target_backup['server_id'] if target_backup else '无'} ({backup_ip}) | 域名={domain or '-'} | NodeIDs={failover_ids}",
     )
     send_tg_alert(
         g,
         "⚠️ 主备自动/手动切机通知",
         primary,
-        f"原因: {reason}；切往 IP: {backup_ip}；NodeIDs: {failover_ids}",
+        f"原因: {reason}；切往 IP: {backup_ip}；域名: {domain or '-'}；NodeIDs: {failover_ids}",
     )
 
     def _run():
+        if domain and backup_ip:
+            apply_dns_update(g, domain, backup_ip, target_backup or primary)
         if target_backup:
             execute_steps_for_node(
                 target_backup["server_id"],
@@ -384,6 +503,18 @@ def trigger_failover_now(primary_server_id: str, reason: str = "手动触发切�
 
     threading.Thread(target=_run, daemon=True).start()
     return True, f"已切往备机 {backup_ip}"
+
+
+def reset_exceeded(server_id: str) -> tuple[bool, str]:
+    cfg = load_config()
+    node = next((n for n in cfg.get("nodes", []) if n["server_id"] == server_id), None)
+    if not node:
+        return False, "未找到服务器"
+    node["traffic_exceeded"] = False
+    node["wall_notified"] = False
+    save_config(cfg)
+    append_log(server_id, "已重置 traffic_exceeded / wall_notified 状态")
+    return True, "状态已重置"
 
 
 def background_guard_loop():
@@ -432,7 +563,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 0; background: #0f172a; color: #e2e8f0; }
   header { background: #1e293b; padding: 14px 24px; border-bottom: 1px solid #334155; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
   h1 { font-size: 18px; margin: 0; }
-  .wrap { max-width: 1280px; margin: 20px auto; padding: 0 16px; }
+  .wrap { max-width: 1320px; margin: 20px auto; padding: 0 16px; }
   .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
   .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
   label { display: block; font-size: 12px; color: #94a3b8; margin-bottom: 4px; }
@@ -441,9 +572,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
   button.warn { background: #d97706; }
   button.danger { background: #dc2626; }
   button.secondary { background: #475569; }
+  button.ok { background: #059669; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th, td { border-bottom: 1px solid #334155; padding: 8px; text-align: left; }
   pre { background: #020617; color: #86efac; padding: 12px; border-radius: 8px; max-height: 320px; overflow: auto; font-size: 12px; }
+  .badge-over { color: #fca5a5; font-weight: bold; }
 </style>
 </head>
 <body>
@@ -459,6 +592,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <h3>全局参数</h3>
     <div class="grid2" id="globalForm"></div>
     <button onclick="saveConfig()">保存全局配置</button>
+    <button class="ok" onclick="testTg()">测试 TG 通知</button>
     <span id="statusBanner" style="margin-left:12px;color:#38bdf8;font-size:13px;"></span>
   </div>
 
@@ -472,7 +606,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
       <div>
         <label>DDNS 域名</label><input id="b_domain" placeholder="node.example.com" />
-        <label style="margin-top:8px;">主用 / 切机 NodeID</label><input id="b_ids" placeholder="104,137" />
+        <label style="margin-top:8px;">主用 / 切机 NodeID</label><input id="b_ids" placeholder="104 137" />
       </div>
       <div>
         <label>流量上限 (GB)</label><input id="b_limit" type="number" step="10" value="900" />
@@ -487,7 +621,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div style="overflow:auto;">
       <table>
         <thead>
-          <tr><th>名称 / server_id / 角色</th><th>initial_ip / 当前 IP</th><th>域名</th><th>主 / 切 NodeID</th><th>流量上限</th><th>操作</th></tr>
+          <tr><th>名称 / server_id / 角色</th><th>initial_ip / 当前 IP</th><th>域名</th><th>主 / 切 NodeID</th><th>流量 / 状态</th><th>操作</th></tr>
         </thead>
         <tbody id="nodesTable"></tbody>
       </table>
@@ -540,7 +674,7 @@ function renderNodes() {
       <td>初始: <code>${n.initial_ip || "-"}</code><br/>当前: <code>${n.ip}:${n.ssh_port || 22}</code></td>
       <td>${n.ddns_domain || "-"}</td>
       <td>主: ${n.active_node_ids || "-"}<br/>切: ${n.failover_node_ids || "-"}</td>
-      <td>${n.traffic_limit_gb} GB</td>
+      <td>${n.traffic_limit_gb} GB<br/>${n.traffic_exceeded ? '<span class="badge-over">已超限</span>' : '正常'}</td>
       <td>
         <button onclick="runSteps('${n.server_id}', ['dns_wall','v2node','tune','probe','traffic_check'])">全量执行</button>
         <button class="secondary" onclick="runSteps('${n.server_id}', ['dns_wall'])">1.DNS防墙</button>
@@ -549,11 +683,29 @@ function renderNodes() {
         <button class="secondary" onclick="runSteps('${n.server_id}', ['probe'])">4.探针</button>
         <button class="secondary" onclick="runSteps('${n.server_id}', ['traffic_check'])">5.查流量</button>
         <button class="warn" onclick="failover('${n.server_id}')">切机</button>
+        <button class="ok" onclick="resetState('${n.server_id}')">重置状态</button>
+        <button class="secondary" onclick="fillEdit('${n.server_id}')">编辑</button>
         <button class="secondary" onclick="selectLog('${n.server_id}')">日志</button>
         <button class="danger" onclick="delNode('${n.server_id}')">删</button>
       </td>
     </tr>
   `).join("");
+}
+function fillEdit(sid) {
+  const n = (CFG.nodes || []).find(x => x.server_id === sid);
+  if (!n) return;
+  document.getElementById("n_sid").value = n.server_id || "";
+  document.getElementById("n_name").value = n.name || "";
+  document.getElementById("n_role").value = n.role || "primary";
+  document.getElementById("n_ip").value = n.ip || "";
+  document.getElementById("n_init_ip").value = n.initial_ip || "";
+  document.getElementById("n_port").value = n.ssh_port || 22;
+  document.getElementById("n_pwd").value = n.ssh_password || "";
+  document.getElementById("n_domain").value = n.ddns_domain || "";
+  document.getElementById("n_active_ids").value = n.active_node_ids || "";
+  document.getElementById("n_failover_ids").value = n.failover_node_ids || "";
+  document.getElementById("n_limit").value = n.traffic_limit_gb ?? 900;
+  document.getElementById("n_chk_port").value = n.check_port ?? 443;
 }
 async function loadAll() {
   const data = await api("/api/config");
@@ -570,11 +722,21 @@ async function saveConfig() {
     const el = document.getElementById("g_" + k);
     if (!el) continue;
     if (typeof CFG.global[k] === "number") CFG.global[k] = Number(el.value);
-    else if (typeof CFG.global[k] === "boolean") CFG.global[k] = (el.value === "true");
+    else if (typeof CFG.global[k] === "boolean") CFG.global[k] = (el.value === "true" || el.value === "1");
     else CFG.global[k] = el.value;
   }
   const res = await api("/api/config", "POST", CFG);
   alert(res.message || "已保存");
+  await loadAll();
+}
+async function testTg() {
+  const res = await api("/api/test-tg", "POST", { server_id: CUR_LOG_NODE || "panel" });
+  alert(res.message || "已发送");
+  if (CUR_LOG_NODE) refreshLog();
+}
+async function resetState(sid) {
+  const res = await api("/api/reset-state", "POST", { server_id: sid });
+  alert(res.message || "已重置");
   await loadAll();
 }
 async function batchImportBackups() {
@@ -740,6 +902,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/api/failover":
             ok, msg = trigger_failover_now(str(data.get("primary_server_id") or ""), reason=str(data.get("reason") or "手动触发切机"))
+            self._json(200 if ok else 400, {"ok": ok, "message": msg})
+            return
+        if self.path == "/api/reset-state":
+            ok, msg = reset_exceeded(str(data.get("server_id") or ""))
+            self._json(200 if ok else 400, {"ok": ok, "message": msg})
+            return
+        if self.path == "/api/test-tg":
+            cfg = load_config()
+            sid = str(data.get("server_id") or "panel").strip()
+            node = next((n for n in cfg.get("nodes", []) if n["server_id"] == sid), {"server_id": sid, "name": sid, "role": "panel"})
+            ok, msg = send_tg_alert(cfg.get("global", {}), "🔔 中控面板测试通知", node, "这是一条测试消息")
             self._json(200 if ok else 400, {"ok": ok, "message": msg})
             return
         self._json(404, {"error": "Not Found"})
